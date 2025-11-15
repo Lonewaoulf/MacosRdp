@@ -1,92 +1,67 @@
-name: RDP macOS
+name: macOS Desktop (VNC)
 
 on:
   workflow_dispatch:
 
 jobs:
-  secure-rdp:
+  macos-vnc:
     runs-on: macos-latest
     timeout-minutes: 3600
 
     steps:
-      - name: Install Homebrew
+      - name: Create VNC User
         run: |
-          if ! command -v brew &>/dev/null; then
-            /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-          fi
+          USERNAME="rdpuser"
+          PASSWORD=$(openssl rand -base64 8)
 
-      - name: Install xrdp and Tailscale
+          echo "VNC_PASSWORD=$PASSWORD" >> $GITHUB_ENV
+
+          sudo sysadminctl -addUser $USERNAME -password "$PASSWORD" -admin
+
+      - name: Enable VNC (macOS Screen Sharing)
         run: |
-          # Install xrdp for RDP access
-          brew install xrdp
+          echo "[INFO] Enabling Screen Sharing..."
 
-          # Install Tailscale
-          brew install tailscale
+          # Enable Remote Management / VNC
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
+            -activate -configure -access -on -restart -agent -privs -all
 
-      - name: Configure xrdp Settings
+          # VNC requires a DES-encrypted password (limit 8 chars)
+          PASS="$VNC_PASSWORD"
+          ENCRYPTED=$(echo -n "$PASS" | /usr/bin/openssl enc -des -salt -base64 -k "vncKey123")
+
+          sudo defaults write /Library/Preferences/com.apple.VNCSettings VNCPassword "$ENCRYPTED"
+
+          sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add /System/Library/CoreServices/RemoteManagement/ARDAgent.app
+          sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp /System/Library/CoreServices/RemoteManagement/ARDAgent.app
+
+      - name: Install Tailscale
         run: |
-          # Start the xrdp service
-          sudo launchctl load /Library/LaunchDaemons/org.freerdp.xrdp.plist
+          curl -fsSL https://tailscale.com/install.sh | sh
 
-          # Ensure the service starts on boot
-          sudo launchctl bootout system /Library/LaunchDaemons/org.freerdp.xrdp.plist
-
-          # Create a new RDP user (macOS default account, for simplicity)
-          sudo sysadminctl -addUser rdpuser -password "$(openssl rand -base64 12)" -admin
-
-          # Set the password for the user (you can customize or use a secure method)
-          RDP_PASSWORD=$(openssl rand -base64 12)
-          sudo sysadminctl -adminUser $USER -adminPassword $PASSWORD -resetPasswordForUser rdpuser -newPassword $RDP_PASSWORD
-
-          # Allow RDP connections
-          sudo /usr/sbin/systemsetup -setremotelogin on
-
-          # Update firewall rules to allow RDP (by default xrdp uses port 3389)
-          sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add /usr/local/bin/xrdp
-          sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp /usr/local/bin/xrdp
-
-      - name: Start Tailscale and Establish Connection
+      - name: Start Tailscale
+        env:
+          TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
         run: |
-          # Start Tailscale with the provided auth key
-          sudo tailscale up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$GITHUB_RUN_ID
+          sudo tailscale up --authkey $TS_KEY --hostname macos-${GITHUB_RUN_ID}
+          sleep 5
 
-          # Wait for Tailscale to assign an IP
-          TAILSCALE_IP=$(tailscale ip -4)
-          
-          # Check if Tailscale IP is successfully assigned
-          if [ -z "$TAILSCALE_IP" ]; then
-            echo "Tailscale IP not assigned. Exiting."
-            exit 1
-          fi
+          TS_IP=$(tailscale ip -4)
+          echo "TAILSCALE_IP=$TS_IP" >> $GITHUB_ENV
 
-          echo "TAILSCALE_IP=$TAILSCALE_IP" >> $GITHUB_ENV
-
-      - name: Verify RDP Accessibility
+      - name: Display Connection Info
         run: |
-          echo "Tailscale IP: $TAILSCALE_IP"
-          
-          # Test if RDP service is listening on port 3389
-          netstat -an | grep 3389
+          echo "=========================="
+          echo "  macOS Desktop Access"
+          echo "=========================="
+          echo "VNC Address: $TAILSCALE_IP:5900"
+          echo "User: rdpuser"
+          echo "Password: $VNC_PASSWORD"
+          echo "=========================="
 
-          # Test RDP connectivity via Tailscale IP (using Netcat to check if port is open)
-          NC_RESULT=$(nc -zv $TAILSCALE_IP 3389 2>&1)
-          if [[ $NC_RESULT != *"succeeded"* ]]; then
-            echo "TCP connection to RDP port 3389 failed"
-            exit 1
-          fi
-
-          echo "TCP connectivity successful!"
-
-      - name: Maintain Connection
+      - name: Keep Alive
         run: |
-          echo "=== RDP ACCESS ==="
-          echo "Address: $TAILSCALE_IP"
-          echo "Username: rdpuser"
-          echo "Password: $RDP_PASSWORD"
-          echo "=================="
-
-          # Keep runner active indefinitely (or until manually cancelled)
           while true; do
-            echo "[$(date)] RDP Active - Use Ctrl+C in workflow to terminate"
+            echo "[ $(date) ] macOS GUI Active"
             sleep 300
           done
